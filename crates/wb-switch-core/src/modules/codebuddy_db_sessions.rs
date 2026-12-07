@@ -72,7 +72,7 @@ pub fn merge_sessions(payload: &mut Value, uid: &str) {
     if extra.is_empty() {
         return;
     }
-    if payload.get("dataRoot").map_or(true, Value::is_null) {
+    if payload.get("dataRoot").is_none_or(Value::is_null) {
         if let Some(root) = data_root() {
             payload["dataRoot"] = json!(root.to_string_lossy());
         }
@@ -91,7 +91,7 @@ pub fn merge_sessions(payload: &mut Value, uid: &str) {
             .filter(|row| {
                 row.get("id")
                     .and_then(Value::as_str)
-                    .map_or(true, |id| !existing.contains(id))
+                    .is_none_or(|id| !existing.contains(id))
             }),
     );
     sessions.sort_by(|left, right| {
