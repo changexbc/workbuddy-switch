@@ -628,6 +628,31 @@ fn insert_session_copy(
             "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
             "created_at" | "updated_at" => rusqlite::types::Value::Integer(now_ms()),
             "deleted_at" => rusqlite::types::Value::Null,
+            // 跨账号复制必须切断源账号的项目归属：project_id 是目标账号本地项目表的
+            // 外键，目标没有该项目时客户端会把整组会话静默丢弃（issue #200）。
+            "project_id" => rusqlite::types::Value::Null,
+            // 副本不是运行中的实例；terminated / working 不会出现在默认任务列表。
+            "status" => match value {
+                rusqlite::types::Value::Text(state)
+                    if !matches!(state.as_str(), "archived" | "completed" | "active" | "idle") =>
+                {
+                    rusqlite::types::Value::Text("completed".to_string())
+                }
+                other => other,
+            },
+            // 排序键是 COALESCE(last_activity_at, created_at)，副本不能比源更早。
+            "last_activity_at" => match value {
+                rusqlite::types::Value::Null => rusqlite::types::Value::Integer(now_ms()),
+                _ => value,
+            },
+            // 客户端按 mode 渲染，空值会退化到无法显示的分支。
+            "source_mode" => match value {
+                rusqlite::types::Value::Null => rusqlite::types::Value::Text("craft".to_string()),
+                rusqlite::types::Value::Text(mode) if mode.trim().is_empty() => {
+                    rusqlite::types::Value::Text("craft".to_string())
+                }
+                other => other,
+            },
             _ => value,
         };
         cols.push(col.clone());

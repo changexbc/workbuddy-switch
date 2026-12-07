@@ -3,6 +3,7 @@ pub mod auth_file;
 pub mod checkin;
 pub mod codebuddy_cli;
 pub mod codebuddy_cn_ide;
+pub mod codebuddy_db_sessions;
 pub mod codebuddy_ide;
 pub mod codebuddy_ide_session;
 pub mod codebuddy_ide_session_sync;

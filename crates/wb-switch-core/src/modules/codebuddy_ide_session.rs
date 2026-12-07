@@ -1,7 +1,13 @@
 //! CodeBuddy IDE（桌面客户端）会话复制：切换账号时把勾选会话复制到目标账号。
 //!
+//! 同时兼容两套存储：
+//! - 旧版：`<数据根>/<uid>/CodeBuddyIDE/<uid>/history/<工作区目录名>/`；
+//! - CodeBuddy 5.0+：`~/.codebuddy/codebuddy.db` 的 `conversations.user_id` +
+//!   `~/.codebuddy/projects/**/*.jsonl`（账号切换必须迁移归属，见
+//!   `codebuddy_db_sessions`）。
+//!
 //! 国内版（`CodeBuddy CN.app`）与国际版（`CodeBuddy.app`）**共用同一套会话存储**
-//! （`<数据根>/<uid>/CodeBuddyIDE/<uid>/history/<工作区目录名>/`）、同一份复制内核、索引合并
+//! 与复制内核、索引合并
 //! 与关联登记，也共用同一个关联命名空间（组内 `variant` 区分 cn / ai）。两者的差异只有三处，
 //! 收敛在 [`IdeFlavor`]：来源 uid 从哪个 IDE 的登录 secret 解析、运行态如何判定、关闭/启动
 //! 哪个客户端。本模块因此只负责：
@@ -18,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::modules::account::{self, get_str};
 use crate::modules::codebuddy_cn_ide;
+use crate::modules::codebuddy_db_sessions;
 use crate::modules::codebuddy_ide;
 use crate::modules::codebuddy_ide_session_sync;
 use crate::modules::config::{backup_dir, utc_iso};
@@ -120,10 +127,14 @@ pub fn ide_data_root() -> Option<PathBuf> {
 ///
 /// 未找到数据根时 `dataRoot` 为 `null`，调用方据此区分「未找到数据目录」与「该账号无会话」。
 pub fn list_codebuddy_ide_sessions(uid: &str) -> Value {
-    match ide_data_root() {
+    let mut value = match ide_data_root() {
         Some(root) => vscode_session::list_sessions_in_store(CODEBUDDY_IDE_STORE, &root, uid),
         None => empty_session_list(Some(uid), None),
-    }
+    };
+    // CodeBuddy 5.0 起新会话写在 ~/.codebuddy/codebuddy.db，旧 history 树可能为空或停更。
+    // 两处都读，避免升级后的会话在「复制会话 / 关联会话」里完全不可见。
+    codebuddy_db_sessions::merge_sessions(&mut value, uid);
+    value
 }
 
 /// 列出**当前国内版 IDE 登录账号**可复制的会话（宿主列表入口）。
@@ -247,8 +258,11 @@ fn switch_ide_with_copy(
     items: &[CopyItem],
     sync_selections: &[SyncSelection],
 ) -> Result<Value, String> {
+    let (db_items, legacy_items): (Vec<&CopyItem>, Vec<&CopyItem>) = items
+        .iter()
+        .partition(|item| codebuddy_db_sessions::is_stored_workspace_hash(&item.workspace_hash));
     if items.is_empty() && sync_selections.is_empty() {
-        return flavor.switch_account(account_id, restart);
+        return switch_plain_with_db_migration(flavor, account_id, restart);
     }
     let acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
@@ -276,9 +290,9 @@ fn switch_ide_with_copy(
     // 关闭前只做确定失败的检查。源 uid 的权威读取放在关闭之后：IDE 运行时
     // `state.vscdb` 可能被占用，此时回退状态文件会误判成「上次用本工具切过的账号」。
     if !items.is_empty() {
-        if ide_data_root().is_none() {
+        if !legacy_items.is_empty() && ide_data_root().is_none() {
             return Err(
-                "未找到 CodeBuddy IDE 数据目录，无法复制会话。请先打开 CodeBuddy IDE 并登录一次。"
+                "未找到 CodeBuddy IDE 数据目录，无法复制旧版会话。请先打开 CodeBuddy IDE 并登录一次。"
                     .to_string(),
             );
         }
@@ -304,9 +318,42 @@ fn switch_ide_with_copy(
         flavor.close(20)?;
     }
 
-    let copy_report = if items.is_empty() {
-        None
-    } else {
+    let mut copy_report: Option<Value> = None;
+
+    // 新版 CodeBuddy 会话库：会话归属写在 conversations.user_id，切号时必须把归属
+    // 迁到目标账号；否则旧账号的会话在新账号里看不到（本次要修的 bug）。
+    if !db_items.is_empty() {
+        let source_uid = match flavor.active_uid() {
+            Some(uid) => uid,
+            None => {
+                relaunch_if_closed(flavor, closed);
+                return Err(
+                    "未检测到 CodeBuddy IDE 当前登录账号，无法迁移新版会话。".to_string(),
+                );
+            }
+        };
+        if source_uid == target_uid {
+            relaunch_if_closed(flavor, closed);
+            return Err("源账号与目标账号相同，无需迁移会话".to_string());
+        }
+        let ids: Vec<String> = db_items
+            .iter()
+            .map(|item| item.conversation_id.clone())
+            .collect();
+        match codebuddy_db_sessions::migrate_sessions(&source_uid, &target_uid, Some(&ids)) {
+            Ok(mut report) => {
+                report["sourceUid"] = json!(source_uid);
+                report["targetUid"] = json!(target_uid);
+                copy_report = Some(report);
+            }
+            Err(error) => {
+                relaunch_if_closed(flavor, closed);
+                return Err(error);
+            }
+        }
+    }
+
+    if !legacy_items.is_empty() {
         let (root, source_uid) = match copy_source(flavor) {
             Ok(source) => source,
             Err(error) => {
@@ -318,7 +365,8 @@ fn switch_ide_with_copy(
             relaunch_if_closed(flavor, closed);
             return Err("源账号与目标账号相同，无需复制会话".to_string());
         }
-        match copy_codebuddy_ide_sessions(&root, &source_uid, &target_uid, items) {
+        let legacy_items: Vec<CopyItem> = legacy_items.into_iter().cloned().collect();
+        match copy_codebuddy_ide_sessions(&root, &source_uid, &target_uid, &legacy_items) {
             Ok(mut report) => {
                 // 复制成功即登记「源 ↔ 副本」关联；登记失败不回滚复制，只写进报告。
                 let link_errors = codebuddy_ide_session_sync::register_copied_sessions(
@@ -330,14 +378,17 @@ fn switch_ide_with_copy(
                 if !link_errors.is_empty() {
                     report["linkErrors"] = json!(link_errors);
                 }
-                Some(report)
+                match copy_report.as_mut() {
+                    Some(base) => merge_copy_report(base, report),
+                    None => copy_report = Some(report),
+                }
             }
             Err(error) => {
                 relaunch_if_closed(flavor, closed);
                 return Err(error);
             }
         }
-    };
+    }
 
     let sync_report = if sync_selections.is_empty() {
         None
@@ -399,6 +450,87 @@ fn switch_ide_with_copy(
             } else {
                 Err(error)
             }
+        }
+    }
+}
+
+/// 普通切号（没有勾选复制/同步）时，也要让新版 CodeBuddy 会话跟着账号走。
+///
+/// 旧版 CodeBuddy 的会话目录属于固定 uid，切号后客户端会读新 uid 目录，会话自然还在；
+/// 新版库的 `conversations.user_id` 是唯一归属，不迁移就看不到旧账号的会话。
+fn switch_plain_with_db_migration(
+    flavor: IdeFlavor,
+    account_id: &str,
+    restart: bool,
+) -> Result<Value, String> {
+    if !codebuddy_db_sessions::available() && !codebuddy_db_sessions::has_session_catalog() {
+        return flavor.switch_account(account_id, restart);
+    }
+    let acc =
+        account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    let target_uid = get_str(&acc, "uid")
+        .ok_or_else(|| "账号缺少 uid，无法定位 CodeBuddy IDE 会话目录".to_string())?;
+    let Some(source_uid) = flavor.active_uid() else {
+        return flavor.switch_account(account_id, restart);
+    };
+    if source_uid == target_uid {
+        return flavor.switch_account(account_id, restart);
+    }
+    let (_, data_dir) = flavor.validate_switch_target(account_id)?;
+    let ide_running = flavor.is_running();
+    if !restart && ide_running {
+        return Err(
+            "检测到 CodeBuddy IDE 正在运行，请先完全退出后再操作，否则写入会被 IDE 覆盖。"
+                .to_string(),
+        );
+    }
+    let closed = restart && ide_running;
+    if closed {
+        eprintln!("[codebuddy-ide-session] closing {}…", flavor.label());
+        flavor.close(20)?;
+    }
+    let mut report = if codebuddy_db_sessions::available() {
+        match codebuddy_db_sessions::migrate_sessions(&source_uid, &target_uid, None) {
+            Ok(report) => report,
+            Err(error) => {
+                relaunch_if_closed(flavor, closed);
+                return Err(error);
+            }
+        }
+    } else {
+        json!({ "copied": [], "skipped": [], "errors": [] })
+    };
+    // 新版会话库为空时（例如用户还没升级到 CodeBuddy 5.0），仍要迁移旧缓存里的
+    // session:<id> 归属，否则客户端按旧 userId 过滤，切到新账号后看不到旧会话。
+    if let Ok(changed) = codebuddy_db_sessions::migrate_catalog_records(&source_uid, &target_uid) {
+        report["catalogChanged"] = json!(changed);
+    }
+    match flavor.inject_and_finish(account_id, &acc, &data_dir, restart) {
+        Ok(mut result) => {
+            result["sessionCopy"] = report;
+            Ok(result)
+        }
+        Err(error) => {
+            if closed {
+                let _ = flavor.launch();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// 把新版库迁移报告并入旧目录树复制报告（两边形状一致的三类清单）。
+fn merge_copy_report(base: &mut Value, extra: Value) {
+    for key in ["copied", "skipped", "errors", "linkErrors"] {
+        let Some(extra_items) = extra.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if extra_items.is_empty() {
+            continue;
+        }
+        match base.get_mut(key).and_then(Value::as_array_mut) {
+            Some(list) => list.extend(extra_items.iter().cloned()),
+            None => base[key] = Value::Array(extra_items.clone()),
         }
     }
 }
