@@ -412,7 +412,14 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
         return false;
     };
-    rows.flatten().any(|name| name == column)
+    let mut found = false;
+    for name in rows.flatten() {
+        if name == column {
+            found = true;
+            break;
+        }
+    }
+    found
 }
 
 /// 工作区目录名的稳定 32 位 hex（仅用于前端分组，不参与文件路径计算）。
